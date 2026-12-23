@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
+    <script>/* GadiGo Classic lives in /classic/; a refresh on one of its pages lands here, so send it back to Classic's start page instead of loading the new app. */
+      if (location.pathname.indexOf('/gadigo-web/classic/') === 0) location.replace('/gadigo-web/classic/');</script>
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
