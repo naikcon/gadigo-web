@@ -1,0 +1,85 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>GadiGo licence reader</title>
+<!-- Reads the text on a licence photo ON THIS DEVICE (Tesseract, Apache-2.0; see LICENSE.md).
+     The photo is never sent anywhere or kept. The website opens this page in a hidden frame,
+     the phone app in a hidden web view (src/components/OcrFrame). It answers with two
+     readings, each a list of lines of words [text, confidence 0-100, x0, y0, x1, y1], or null. -->
+<script src="tesseract.min.js"></script>
+<script>
+const app = window.ReactNativeWebView;
+const say = m => app ? app.postMessage(JSON.stringify(m)) : parent.postMessage(m, location.origin);
+const SIDE = 1600;
+
+// The card is the largest bright patch in the picture. Cutting the desk away matters: with it,
+// small print is skipped. Returns [x, y, width, height], or the whole picture if unsure.
+function cardBox(img) {
+  const W = 160, H = Math.max(1, Math.round(W * img.naturalHeight / img.naturalWidth)), all = [0, 0, img.naturalWidth, img.naturalHeight];
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data, g = new Uint8Array(W * H), hist = new Array(256).fill(0);
+  let sum = 0;
+  for (let i = 0; i < g.length; i++) { g[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11; hist[g[i]]++; sum += g[i]; }
+  let cut = 0, most = 0;   // Otsu: the brightness that best splits the picture in two
+  for (let t = 0, n = 0, s = 0; t < 256; t++) {
+    n += hist[t]; s += t * hist[t];
+    if (!n || n === g.length) continue;
+    const v = n * (g.length - n) * (s / n - (sum - s) / (g.length - n)) ** 2;
+    if (v > most) { most = v; cut = t; }
+  }
+  const seen = new Uint8Array(g.length);
+  let top = { n: 0 };
+  for (let i = 0; i < g.length; i++) {
+    if (seen[i] || g[i] <= cut) continue;
+    const todo = [i], b = { n: 0, x0: W, x1: 0, y0: H, y1: 0 }; seen[i] = 1;
+    while (todo.length) {
+      const p = todo.pop(), px = p % W, py = Math.floor(p / W);
+      b.n++; b.x0 = Math.min(b.x0, px); b.x1 = Math.max(b.x1, px); b.y0 = Math.min(b.y0, py); b.y1 = Math.max(b.y1, py);
+      for (const q of [px ? p - 1 : -1, px < W - 1 ? p + 1 : -1, p - W, p + W]) if (q >= 0 && q < g.length && !seen[q] && g[q] > cut) { seen[q] = 1; todo.push(q); }
+    }
+    if (b.n > top.n) top = b;
+  }
+  const w = top.x1 - top.x0 + 1, h = top.y1 - top.y0 + 1, k = img.naturalWidth / W;
+  if (!top.n || w * h < W * H * .15 || top.n < w * h * .5) return all;
+  const l = Math.max(0, top.x0 - 2), t = Math.max(0, top.y0 - 2);
+  return [l * k, t * k, Math.min(W - l, w + 4) * k, Math.min(H - t, h + 4) * k];
+}
+
+function draw(img, [sx, sy, sw, sh], turn) {
+  const k = SIDE / Math.max(sw, sh), w = Math.round(sw * k), h = Math.round(sh * k);
+  const c = document.createElement('canvas');
+  c.width = turn % 2 ? h : w; c.height = turn % 2 ? w : h;
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+  x.translate(c.width / 2, c.height / 2); x.rotate(turn * Math.PI / 2); x.drawImage(img, sx, sy, sw, sh, -w / 2, -h / 2, w, h);
+  return c;
+}
+
+let worker;
+async function read(src) {
+  try {
+    // Not img.decode(): in a hidden page that can wait for the screen.
+    const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error('photo')); i.src = src; });
+    worker ??= Tesseract.createWorker('eng', 1, { workerPath: 'worker.min.js', corePath: 'tesseract-core-simd-lstm.wasm.js', langPath: '.', workerBlobURL: false });
+    const w = await worker, box = cardBox(img), whole = box[2] === img.naturalWidth && box[3] === img.naturalHeight;
+    const pass = async (turn, mode, light) => {
+      await w.setParameters({ tessedit_pageseg_mode: mode, thresholding_method: light });
+      const { data } = await w.recognize(draw(img, box, turn), {}, { blocks: true, text: false });
+      return (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.map(l =>
+        l.words.map(o => [o.text, Math.round(o.confidence), o.bbox.x0, o.bbox.y0, o.bbox.x1, o.bbox.y1]))));
+    };
+    let best = [], most = -1, turned = 0;
+    for (const turn of [0, 1, 3, 2]) {   // a sideways or upside-down photo reads as nonsense: turn it
+      const lines = await pass(turn, '6', '0');
+      const clear = lines.flat().filter(o => o[1] >= 70 && /[A-Za-z0-9]{3}/.test(o[0])).length;
+      if (clear > most) { best = lines; most = clear; turned = turn; }
+      if (clear >= 8) break;
+    }
+    // Two different ways of looking find more than one, and catch each other's mistakes:
+    // rows of text with one brightness, then loose words with the brightness judged locally.
+    // With the desk still in the picture, judging it locally turns its texture into specks (minutes).
+    say({ gadigoOcr: most < 3 ? [best] : [best, await pass(turned, '11', whole ? '0' : '2')] });
+  } catch (e) { worker = undefined; say({ gadigoOcr: null, error: String(e) }); }
+}
+addEventListener('message', e => { if (!app && e.origin === location.origin && e.source === parent && e.data?.gadigoRead) read(e.data.gadigoRead); });
+say({ gadigoOcr: 'ready' });
+</script>
